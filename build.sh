@@ -105,26 +105,33 @@ codesign --verify --deep --strict --verbose=2 "$BUNDLE_NAME"
 
 # Notarize if requested
 if [ "$NOTARIZE" = true ]; then
-    if [ -z "$APP_STORE_CONNECT_KEY" ] || [ -z "$APP_STORE_CONNECT_KEY_ID" ] || [ -z "$APP_STORE_CONNECT_ISSUER_ID" ]; then
-        echo "Error: Notarization requires APP_STORE_CONNECT_KEY, APP_STORE_CONNECT_KEY_ID, and APP_STORE_CONNECT_ISSUER_ID environment variables"
-        exit 1
-    fi
-
     echo "Notarizing app..."
-    # Write API key to restricted temp file and guarantee cleanup on exit
-    KEY_FILE=$(umask 077 && mktemp)
-    trap 'rm -f "$KEY_FILE" "${BUNDLE_NAME%.app}.zip"' EXIT
-    printf '%s\n' "$APP_STORE_CONNECT_KEY" > "$KEY_FILE"
-
     # Create zip for notarization
     ditto -c -k --keepParent "$BUNDLE_NAME" "${BUNDLE_NAME%.app}.zip"
 
-    # Submit for notarization
-    xcrun notarytool submit "${BUNDLE_NAME%.app}.zip" \
-        --key "$KEY_FILE" \
-        --key-id "$APP_STORE_CONNECT_KEY_ID" \
-        --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
-        --wait
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
+        if [ -n "${NOTARY_KEYCHAIN:-}" ]; then
+            NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
+        fi
+        trap 'rm -f "${BUNDLE_NAME%.app}.zip"' EXIT
+        xcrun notarytool submit "${BUNDLE_NAME%.app}.zip" "${NOTARY_ARGS[@]}" --wait
+    elif [ -n "${APP_STORE_CONNECT_KEY:-}" ] && [ -n "${APP_STORE_CONNECT_KEY_ID:-}" ] && [ -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]; then
+        # Write API key to restricted temp file and guarantee cleanup on exit
+        KEY_FILE=$(umask 077 && mktemp)
+        trap 'rm -f "$KEY_FILE" "${BUNDLE_NAME%.app}.zip"' EXIT
+        printf '%s\n' "$APP_STORE_CONNECT_KEY" > "$KEY_FILE"
+        xcrun notarytool submit "${BUNDLE_NAME%.app}.zip" \
+            --key "$KEY_FILE" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
+            --wait
+        rm -f "$KEY_FILE"
+    else
+        rm -f "${BUNDLE_NAME%.app}.zip"
+        echo "Error: Notarization requires NOTARY_PROFILE or APP_STORE_CONNECT_KEY/KEY_ID/ISSUER_ID" >&2
+        exit 1
+    fi
 
     # Staple the notarization ticket (stapler staple attaches and validates the ticket) + Gatekeeper assessment
     echo "Stapling notarization ticket and verifying with Gatekeeper..."
@@ -132,7 +139,7 @@ if [ "$NOTARIZE" = true ]; then
     spctl --assess --type execute --verbose=4 "$BUNDLE_NAME"
 
     # Clean up
-    rm -f "$KEY_FILE" "${BUNDLE_NAME%.app}.zip"
+    rm -f "${BUNDLE_NAME%.app}.zip"
     trap - EXIT
 
     echo "Notarization complete!"

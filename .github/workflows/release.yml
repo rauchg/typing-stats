@@ -1,214 +1,105 @@
-name: Release
+name: Build Release Artifact
 
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build (e.g. v0.0.32)'
+        required: true
+        type: string
+
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: build-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build:
+    name: Build unsigned release artifact
     runs-on: macos-15
-    environment: release
+    timeout-minutes: 25
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      id-token: write # Mint OIDC token for Sigstore build provenance attestation
+      attestations: write # Record artifact provenance for TypingStats-unsigned.zip
     steps:
+      - name: Resolve tag and version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Invalid release tag: $TAG (expected numeric vX.Y.Z; prerelease suffixes are unsupported by Sparkle stable feed)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Verify tag is on main
+      - name: Verify tagged commit is an ancestor of main
+        id: commit
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if ! git merge-base --is-ancestor "HEAD^{commit}" refs/remotes/origin/main; then
-            echo "Tagged commit $GITHUB_SHA is not an ancestor of origin/main" >&2
+          TAG_COMMIT=$(git rev-parse "HEAD^{commit}")
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main; then
+            echo "Tagged commit $TAG_COMMIT is not an ancestor of origin/main" >&2
             exit 1
           fi
+          echo "sha=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
 
-      - name: Get version
-        id: version
-        run: |
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid version tag: $VERSION" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Import code signing certificate
+      - name: Build unsigned release app bundle
         env:
-          CERTIFICATE_P12: ${{ secrets.CERTIFICATE_P12 }}
-          CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
-        run: |
-          umask 077
-          # Create temporary keychain
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          P12_PATH="$RUNNER_TEMP/certificate.p12"
-          CA_PATH="$RUNNER_TEMP/DeveloperIDG2CA.cer"
-          trap 'rm -f "$P12_PATH" "$CA_PATH"' EXIT
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNING_IDENTITY: "-"
+        run: ./build.sh --release
 
-          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          # Import certificate restricted to codesign/security (no -A flag)
-          echo "$CERTIFICATE_P12" | base64 --decode > "$P12_PATH"
-          security import "$P12_PATH" -P "$CERTIFICATE_PASSWORD" -t cert -f pkcs12 -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
-          rm -f "$P12_PATH"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
-
-          # Download, verify SHA-256, and import Apple intermediate certificate
-          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$CA_PATH"
-          echo "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a  $CA_PATH" | shasum -a 256 -c -
-          security import "$CA_PATH" -k "$KEYCHAIN_PATH" || true
-
-      - name: Build and notarize
+      - name: Package unsigned artifact and checksums
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          SIGNING_IDENTITY: "Developer ID Application: Guillermo Rauch (DD5LU2JV6J)"
-          APP_STORE_CONNECT_KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
-          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-        run: ./build.sh --release --notarize
-
-      - name: Create zip
-        run: ditto -c -k --keepParent "Typing Stats.app" TypingStats.zip
-
-      - name: Download and verify Sparkle tools
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG_COMMIT: ${{ steps.commit.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
-          curl -fsSL -o /tmp/sparkle.tar.xz "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz"
-          echo "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27  /tmp/sparkle.tar.xz" | shasum -a 256 -c -
-          cd /tmp && tar xf sparkle.tar.xz
+          mkdir -p dist
+          ditto -c -k --keepParent "Typing Stats.app" dist/TypingStats-unsigned.zip
+          ( cd dist && shasum -a 256 TypingStats-unsigned.zip > SHA256SUMS.txt )
+          jq -n \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg commit "$TAG_COMMIT" \
+            --arg run_id "$RUN_ID" \
+            '{tag: $tag, version: $version, commit: $commit, run_id: $run_id}' \
+            > dist/build-metadata.json
+          cat dist/SHA256SUMS.txt
+          cat dist/build-metadata.json
 
-      - name: Sign update and verify against SUPublicEDKey
-        id: sign
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          OUTPUT=$(echo "$SPARKLE_PRIVATE_KEY" | /tmp/bin/sign_update TypingStats.zip --ed-key-file -)
-          SIGNATURE=$(echo "$OUTPUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')
-          LENGTH=$(echo "$OUTPUT" | sed -n 's/.*length="\([^"]*\)".*/\1/p')
-          if [ -z "$SIGNATURE" ] || [ -z "$LENGTH" ]; then
-            echo "Failed to extract Sparkle signature or length" >&2
-            exit 1
-          fi
-          PLIST_PUBKEY=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "Typing Stats.app/Contents/Info.plist")
-          SIGNATURE="$SIGNATURE" PLIST_PUBKEY="$PLIST_PUBKEY" swift - <<'SWIFT'
-          import Foundation
-          import CryptoKit
-
-          let env = ProcessInfo.processInfo.environment
-          guard let pubB64 = env["PLIST_PUBKEY"], let pubData = Data(base64Encoded: pubB64),
-                let sigB64 = env["SIGNATURE"], let sigData = Data(base64Encoded: sigB64),
-                let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pubData),
-                let zipData = try? Data(contentsOf: URL(fileURLWithPath: "TypingStats.zip")),
-                pubKey.isValidSignature(sigData, for: zipData) else {
-              fputs("ERROR: SPARKLE_PRIVATE_KEY signature does not match SUPublicEDKey in Info.plist\n", stderr)
-              exit(1)
-          }
-          SWIFT
-          echo "signature=$SIGNATURE" >> "$GITHUB_OUTPUT"
-          echo "length=$LENGTH" >> "$GITHUB_OUTPUT"
-
-      - name: Update cask formula
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          SHA=$(shasum -a 256 TypingStats.zip | awk '{print $1}')
-          sed -i '' "s/version \".*\"/version \"$VERSION\"/" Casks/typing-stats.rb
-          sed -i '' "s/sha256 \".*\"/sha256 \"$SHA\"/" Casks/typing-stats.rb
-
-      - name: Update and sign appcast.xml
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          SIGNATURE: ${{ steps.sign.outputs.signature }}
-          LENGTH: ${{ steps.sign.outputs.length }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          DATE=$(date -u +"%a, %d %b %Y %H:%M:%S +0000")
-          cat > appcast.xml << EOF
-          <?xml version="1.0" encoding="utf-8"?>
-          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-            <channel>
-              <title>Typing Stats</title>
-              <item>
-                <title>Version ${VERSION}</title>
-                <sparkle:version>${VERSION}</sparkle:version>
-                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
-                <pubDate>${DATE}</pubDate>
-                <enclosure url="https://github.com/rauchg/typing-stats/releases/download/v${VERSION}/TypingStats.zip"
-                           type="application/octet-stream"
-                           length="${LENGTH}"
-                           sparkle:edSignature="${SIGNATURE}"/>
-              </item>
-            </channel>
-          </rss>
-          EOF
-          echo "$SPARKLE_PRIVATE_KEY" | /tmp/bin/sign_update appcast.xml --ed-key-file -
-          echo "$SPARKLE_PRIVATE_KEY" | /tmp/bin/sign_update --verify appcast.xml --ed-key-file -
-
-      - name: Create Release
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
+      - name: Attest build provenance for unsigned artifact
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          files: |
-            TypingStats.zip
-            appcast.xml
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          subject-path: dist/TypingStats-unsigned.zip
 
-      - name: Open PR with updated cask and bridge appcast
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          HEAD_OID=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
-          CASK_B64=$(base64 < Casks/typing-stats.rb | tr -d '\n')
-          APPCAST_B64=$(base64 < appcast.xml | tr -d '\n')
-          BRANCH="release/v${VERSION}"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-            -f ref="refs/heads/${BRANCH}" -f sha="$HEAD_OID"
-          RESPONSE=$(jq -n \
-            --arg repo "$GITHUB_REPOSITORY" \
-            --arg branch "$BRANCH" \
-            --arg oid "$HEAD_OID" \
-            --arg msg "Update to v${VERSION}" \
-            --arg cask "$CASK_B64" \
-            --arg appcast "$APPCAST_B64" \
-            '{
-              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid signature { isValid } } } }",
-              variables: {
-                input: {
-                  branch: { repositoryNameWithOwner: $repo, branchName: $branch },
-                  expectedHeadOid: $oid,
-                  message: { headline: $msg },
-                  fileChanges: {
-                    additions: [
-                      { path: "Casks/typing-stats.rb", contents: $cask },
-                      { path: "appcast.xml", contents: $appcast }
-                    ]
-                  }
-                }
-              }
-            }' | gh api graphql --input -)
-          echo "$RESPONSE" | jq -e '.data.createCommitOnBranch.commit.signature.isValid == true' > /dev/null || {
-            echo "Automated commit signature verification failed: $RESPONSE" >&2
-            exit 1
-          }
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/pulls" \
-            -f title="Update cask and appcast to v${VERSION}" \
-            -f head="$BRANCH" \
-            -f base="main" \
-            -f body="Updates \`Casks/typing-stats.rb\` and \`appcast.xml\` (for legacy <= v0.0.30 installs polling \`raw.githubusercontent.com\`) to v${VERSION}."
-
-      - name: Clean up signing keychain
-        if: always()
-        run: |
-          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
-          security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || rm -f "$KEYCHAIN_PATH"
+      - name: Upload unsigned release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typing-stats-unsigned-${{ steps.meta.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
